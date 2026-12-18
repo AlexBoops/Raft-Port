@@ -1,0 +1,6 @@
+server_url=https://raft.dawnhighschool.com
+realtime_url=wss://raft.dawnhighschool.com/realtime
+engine_path=Unity/SteamworksNET
+app_id=648800
+request_timeout_ms=8000
+persistent_id=true
