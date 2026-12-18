@@ -179,15 +179,41 @@
       }
     </script>
 
-    <!-- Multi-CDN mirror fallback (jsDelivr -> GitHub Raw -> RawGitHack) + .part0001..NNNN stitcher -->
+    <!-- Instant mirror failover + cooldown + .part0001..NNNN stitcher + live MB/percent loader UI -->
     <script>
       (function () {
         var MIRRORS = [
-          "https://cdn.jsdelivr.net/gh/AlexBoops/Raft-Port@main/",
-          "https://raw.githubusercontent.com/AlexBoops/Raft-Port/main/",
-          "https://raw.githack.com/AlexBoops/Raft-Port/main/"
+          { name: "jsDelivr", base: "https://cdn.jsdelivr.net/gh/AlexBoops/Raft-Port@main/" },
+          { name: "GitHubRaw", base: "https://raw.githubusercontent.com/AlexBoops/Raft-Port/main/" },
+          { name: "GitHack", base: "https://raw.githack.com/AlexBoops/Raft-Port/main/" }
         ];
-        window.__RAFT_MIRRORS = MIRRORS;
+        window.__RAFT_MIRRORS = MIRRORS.map(function (m) { return m.base; });
+
+        // Penalize mirrors that return 403/429/5xx/timeouts so subsequent island requests skip them immediately
+        var mirrorCooldownUntil = MIRRORS.map(function () { return 0; });
+        var mirrorFailures = MIRRORS.map(function () { return 0; });
+
+        function getOrderedMirrorIndices() {
+          var now = Date.now();
+          return MIRRORS.map(function (_, idx) { return idx; }).sort(function (a, b) {
+            var aDown = mirrorCooldownUntil[a] > now ? 1 : 0;
+            var bDown = mirrorCooldownUntil[b] > now ? 1 : 0;
+            if (aDown !== bDown) return aDown - bDown;
+            if (mirrorFailures[a] !== mirrorFailures[b]) return mirrorFailures[a] - mirrorFailures[b];
+            return a - b;
+          });
+        }
+
+        function markMirrorBad(idx, status) {
+          mirrorFailures[idx] = Math.min(10, mirrorFailures[idx] + 1);
+          var cooldownMs = (status === 403 || status === 429) ? 45000 : 12000;
+          mirrorCooldownUntil[idx] = Date.now() + cooldownMs;
+        }
+
+        function markMirrorGood(idx) {
+          mirrorFailures[idx] = Math.max(0, mirrorFailures[idx] - 1);
+          mirrorCooldownUntil[idx] = 0;
+        }
 
         var KNOWN_PART_COUNTS = {
           "Build/WebGLBuild.data.unityweb": 25,
@@ -279,8 +305,8 @@
           if (typeof url !== "string" || !url) return null;
           if (/^(?:blob:|data:|javascript:|mailto:|about:)/i.test(url)) return null;
           for (var i = 0; i < MIRRORS.length; i++) {
-            if (url.indexOf(MIRRORS[i]) === 0) {
-              return url.slice(MIRRORS[i].length);
+            if (url.indexOf(MIRRORS[i].base) === 0) {
+              return url.slice(MIRRORS[i].base.length);
             }
           }
           if (/^https?:\/\//i.test(url)) return null;
@@ -289,18 +315,36 @@
 
         var nativeFetch = window.fetch.bind(window);
 
+        function fetchWithTimeout(url, init, timeoutMs) {
+          if (typeof AbortController === "undefined") return nativeFetch(url, init);
+          var ctrl = new AbortController();
+          var timer = setTimeout(function () { ctrl.abort(); }, timeoutMs);
+          var merged = Object.assign({}, init || {}, { signal: ctrl.signal });
+          return nativeFetch(url, merged).finally(function () { clearTimeout(timer); });
+        }
+
         async function fetchMirrorStream(rel, init, trackKey) {
+          var order = getOrderedMirrorIndices();
           var lastErr = null;
-          for (var i = 0; i < MIRRORS.length; i++) {
-            var mirrorName = i === 0 ? "jsDelivr" : (i === 1 ? "GitHubRaw" : "GitHack");
-            var target = MIRRORS[i] + rel;
-            if (fileDetail) fileDetail.textContent = rel + " (" + mirrorName + ")";
+          var timeoutMs = /^StreamingAssets\/Islands\//i.test(rel) ? 7000 : 20000;
+
+          for (var i = 0; i < order.length; i++) {
+            var idx = order[i];
+            var mirror = MIRRORS[idx];
+            var target = mirror.base + rel;
+            if (fileDetail) fileDetail.textContent = rel + " (" + mirror.name + ")";
             try {
-              var res = await nativeFetch(target, init);
+              var res = await fetchWithTimeout(target, init, timeoutMs);
               if (!res || !res.ok) {
-                lastErr = new Error("HTTP " + (res ? res.status : 0) + " for " + target);
+                var status = res ? res.status : 0;
+                if (status === 403 || status === 429 || status >= 500 || status === 0) {
+                  markMirrorBad(idx, status);
+                }
+                lastErr = new Error("HTTP " + status + " for " + target);
                 continue;
               }
+              markMirrorGood(idx);
+
               var contentLength = parseInt(res.headers.get("content-length") || "0", 10) || 0;
               if (!res.body || !res.body.getReader) {
                 var buf = await res.arrayBuffer();
@@ -322,6 +366,7 @@
               var assembled = new Blob(chunks, { type: res.headers.get("content-type") || "application/octet-stream" });
               return new Response(assembled, { status: res.status, statusText: res.statusText, headers: res.headers });
             } catch (err) {
+              markMirrorBad(idx, 0);
               lastErr = err;
             }
           }
@@ -397,14 +442,16 @@
           var origSend = OrigXHR.prototype.send;
 
           OrigXHR.prototype.open = function (method, url) {
+            var order = getOrderedMirrorIndices();
             this.__raftMethod = method;
             this.__raftArgs = Array.prototype.slice.call(arguments, 2);
             this.__raftRel = typeof url === "string" ? toRelPath(url) : null;
-            this.__raftIdx = 0;
+            this.__raftOrder = order;
+            this.__raftOrderPos = 0;
             this.__raftRetrying = false;
             this.__raftStitchTried = false;
             if (this.__raftRel) {
-              arguments[1] = MIRRORS[0] + this.__raftRel;
+              arguments[1] = MIRRORS[order[0]].base + this.__raftRel;
             }
             return origOpen.apply(this, arguments);
           };
@@ -423,13 +470,19 @@
               });
               xhr.addEventListener("loadend", function () {
                 if (xhr.readyState !== 4) return;
-                var failed = xhr.status === 0 || xhr.status === 403 || xhr.status === 404;
-                if (!failed) return;
+                var failed = xhr.status === 0 || xhr.status === 403 || xhr.status === 404 || xhr.status >= 500;
+                if (!failed) {
+                  markMirrorGood(xhr.__raftOrder[xhr.__raftOrderPos] || 0);
+                  return;
+                }
 
-                if (!xhr.__raftRetrying && xhr.__raftIdx + 1 < MIRRORS.length) {
+                markMirrorBad(xhr.__raftOrder[xhr.__raftOrderPos] || 0, xhr.status);
+
+                if (!xhr.__raftRetrying && xhr.__raftOrderPos + 1 < xhr.__raftOrder.length) {
                   xhr.__raftRetrying = true;
-                  xhr.__raftIdx++;
-                  var nextUrl = MIRRORS[xhr.__raftIdx] + xhr.__raftRel;
+                  xhr.__raftOrderPos++;
+                  var nextMirror = MIRRORS[xhr.__raftOrder[xhr.__raftOrderPos]];
+                  var nextUrl = nextMirror.base + xhr.__raftRel;
                   var rt = xhr.responseType;
                   origOpen.apply(xhr, [xhr.__raftMethod, nextUrl].concat(xhr.__raftArgs || []));
                   if (rt) {
